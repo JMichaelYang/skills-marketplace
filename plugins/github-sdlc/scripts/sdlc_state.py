@@ -22,7 +22,8 @@ NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 MIN_STALE = 60
 SLUG = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
-BLOCKED_RE = re.compile(rf"blocked by\s+((?:(?:{SLUG})?#\d+(?:\s*(?:,|and|&)\s*)?)+)", re.I)
+BLOCKER = rf"(?:https?://github\.com/{SLUG}/issues/\d+/?|(?:{SLUG})?#\d+)"
+BLOCKED_RE = re.compile(rf"blocked by\s+((?:{BLOCKER}(?:\s*(?:,|and|&)\s*)?)+)", re.I)
 REF_RE = re.compile(rf"^(?:https?://github\.com/({SLUG})/issues/(\d+)/?|({SLUG})#(\d+)|#?(\d+))$")
 
 
@@ -223,8 +224,8 @@ def number(text):
 def blockers_in(body, slug):
     found = []
     for match in BLOCKED_RE.finditer(body or ""):
-        for other, b in re.findall(rf"({SLUG})?#(\d+)", match.group(1)):
-            r = format_ref(other or slug, int(b))
+        for item in re.findall(BLOCKER, match.group(1)):
+            r = ref(item, default=slug)
             if r not in found:
                 found.append(r)
     return found
@@ -240,9 +241,14 @@ def fetch(refs, known):
     open_cache = {}
     entries = {}
     for n in refs:
-        issue = view(n, "number,title,body")
+        issue = view(n, "number,title,body,blockedBy")
+        native = []
+        for node in issue["blockedBy"]["nodes"]:
+            b = format_ref(node["repository"]["nameWithOwner"], node["number"])
+            open_cache.setdefault(b, node.get("state") == "OPEN")
+            native.append(b)
         blockers = []
-        for b in blockers_in(issue.get("body"), split_ref(n)[0]):
+        for b in unique(native + blockers_in(issue.get("body"), split_ref(n)[0])):
             if b == n:
                 continue
             if b not in tracked:
