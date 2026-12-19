@@ -21,15 +21,6 @@ def fail(message):
     sys.exit(2)
 
 
-def default_repo(repo):
-    if repo:
-        return repo
-    result = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], capture_output=True, text=True)
-    if result.returncode != 0 or not result.stdout.strip():
-        fail(f"cannot find the current repo; pass --repo: {result.stderr.strip()}")
-    return result.stdout.strip()
-
-
 def load_plan(path, repo):
     try:
         with open(path) as f:
@@ -160,11 +151,13 @@ def report(plan, state):
 def main():
     parser = argparse.ArgumentParser(prog="create_epic.py")
     parser.add_argument("plan")
-    parser.add_argument("--repo")
+    parser.add_argument("--repo", required=True)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    repo = default_repo(args.repo)
+    if not re.fullmatch(REPO, args.repo):
+        fail("--repo must be 'owner/name'")
+    repo = args.repo
     plan = load_plan(args.plan, repo)
     state_path = re.sub(r"\.json$", "", args.plan) + ".filed.json"
     state = load_state(state_path, repo)
