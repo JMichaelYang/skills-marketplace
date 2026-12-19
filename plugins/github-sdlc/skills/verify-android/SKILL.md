@@ -3,7 +3,7 @@ name: verify-android
 description: Use when the user or verify-change asks to verify, test, or check a change on an Android emulator or device.
 ---
 
-Args: `[--issue <n>] [--scripts <dir>] <checks and rules>`, where rules may name the serial, build command, APK and package. Follow [../verify-change/references/contract.md](../verify-change/references/contract.md) with `<surface>` `android`; it defines `lock`, `<session>` and `<evidence>`.
+Args: `[--issue <ref>] [--scripts <dir>] <checks and rules>`, where rules may name the serial, build command, APK and package. Follow [../verify-change/references/contract.md](../verify-change/references/contract.md) with `<surface>` `android`; it defines `<ref>`, `lock`, `<session>` and `<evidence>`, and its locks are shared by every repo on the machine.
 
 - `<sdk>` is `$ANDROID_HOME` if set, else `~/Library/Android/sdk`. `adb` is `<sdk>/platform-tools/adb` if it exists, else `adb` on PATH; always run it as `adb -s <serial>`. `shell`, `exec-out` and `exec-in` rejoin their args into one device shell command, so quote spaces and `$` a second time, as below.
 - Never start an emulator or run `emu`, `reboot`, `root`, `remount`, `uninstall`, `pm clear`, `settings put`, or `install` without `-r`. If install needs any of them (e.g. `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or a downgrade), fail with its output.
