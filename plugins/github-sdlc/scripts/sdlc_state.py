@@ -15,20 +15,22 @@ STATUSES = ("waiting", "running", "pr_open", "merged", "cleaned")
 DONE = ("merged", "cleaned")
 FIELDS = ("blockers", "session", "id", "status", "pr", "verify", "notes")
 APPENDABLE = ("blockers", "notes")
-RESERVED = ("locks.json",)
+VERSION = 2
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 MIN_STALE = 60
-BLOCKED_RE = re.compile(r"blocked by\s+((?:#\d+(?:\s*(?:,|and|&)\s*)?)+)", re.I)
+SLUG = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+BLOCKED_RE = re.compile(rf"blocked by\s+((?:(?:{SLUG})?#\d+(?:\s*(?:,|and|&)\s*)?)+)", re.I)
+REF_RE = re.compile(rf"^(?:https?://github\.com/({SLUG})/issues/(\d+)/?|({SLUG})#(\d+)|#?(\d+))$")
 
 
 class Fail(Exception):
     pass
 
 
-def run(cmd):
+def run(cmd, cwd=None):
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True)
+        out = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
     except FileNotFoundError:
         raise Fail(f"{cmd[0]} not found on PATH")
     if out.returncode:
@@ -36,21 +38,20 @@ def run(cmd):
     return out.stdout
 
 
-def state_dir():
-    common = run(["git", "rev-parse", "--git-common-dir"]).strip()
-    return os.path.join(os.path.abspath(common), "github-sdlc")
+def home():
+    return os.path.abspath(os.path.expanduser(os.environ.get("GITHUB_SDLC_HOME") or "~/.config/github-sdlc"))
 
 
-def is_state_file(name):
-    return (
-        name.endswith(".json")
-        and name not in RESERVED
-        and not name.startswith(("watch-", "."))
-    )
+def coordinators():
+    return os.path.join(home(), "coordinators")
+
+
+def state_path(name):
+    return os.path.join(coordinators(), name, "state.json")
 
 
 def check_name(name):
-    if not NAME_RE.match(name) or not is_state_file(name + ".json"):
+    if not NAME_RE.match(name):
         raise Fail(f"invalid coordinator name: {name}")
     return name
 
@@ -58,15 +59,87 @@ def check_name(name):
 def resolve(arg):
     if arg and (os.sep in arg or arg.endswith(".json")):
         return os.path.abspath(arg)
-    d = state_dir()
     if arg:
-        return os.path.join(d, check_name(arg) + ".json")
-    found = sorted(f for f in os.listdir(d) if is_state_file(f)) if os.path.isdir(d) else []
+        return state_path(check_name(arg))
+    d = coordinators()
+    found = sorted(f for f in os.listdir(d) if os.path.isfile(state_path(f))) if os.path.isdir(d) else []
     if len(found) == 1:
-        return os.path.join(d, found[0])
+        return state_path(found[0])
     if not found:
-        raise Fail(f"no state in {d}; run init first")
-    raise Fail("several state files, pass --state: " + ", ".join(f[:-5] for f in found))
+        raise Fail(f"no coordinator in {d}; run init first")
+    raise Fail("several coordinators, pass --state: " + ", ".join(found))
+
+
+def format_ref(slug, n):
+    return f"{slug}#{n}"
+
+
+def split_ref(ref):
+    slug, n = ref.rsplit("#", 1)
+    return slug, int(n)
+
+
+def cwd_repo():
+    try:
+        return json.loads(run(["gh", "repo", "view", "--json", "nameWithOwner"]))["nameWithOwner"]
+    except (Fail, ValueError, KeyError):
+        return None
+
+
+def parse_ref(text, repos=(), default=None):
+    m = REF_RE.match(str(text).strip())
+    if not m:
+        raise Fail(f"not an issue ref: {text}")
+    if m.group(1):
+        return m.group(1), int(m.group(2))
+    if m.group(3):
+        return m.group(3), int(m.group(4))
+    n = int(m.group(5))
+    if default:
+        return default, n
+    if len(repos) == 1:
+        return next(iter(repos)), n
+    here = cwd_repo()
+    if here and (not repos or here in repos):
+        return here, n
+    choices = ", ".join(sorted(repos)) or "none"
+    raise Fail(f"#{n} is ambiguous; name its repo as owner/repo#{n} (repos: {choices})")
+
+
+def ref(text, repos=(), default=None):
+    return format_ref(*parse_ref(text, repos, default))
+
+
+def shown(key, repos):
+    slug, n = split_ref(key)
+    return f"#{n}" if list(repos) == [slug] else key
+
+
+def repo_info(path, rules):
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(path):
+        raise Fail(f"no directory at {path}")
+    info = json.loads(run(["gh", "repo", "view", "--json", "nameWithOwner,defaultBranchRef"], cwd=path))
+    branch = (info.get("defaultBranchRef") or {}).get("name")
+    return info["nameWithOwner"], {"path": path, "default_branch": branch, "rules": rules}
+
+
+def read_rules(arg):
+    if arg == "-":
+        return sys.stdin.read()
+    if arg:
+        with open(arg) as fh:
+            return fh.read()
+    return None
+
+
+def tracked_refs(texts, repos):
+    refs = unique(ref(t, repos) for t in texts)
+    for r in refs:
+        slug = split_ref(r)[0]
+        if slug not in repos:
+            raise Fail(f"{r}: {slug} is not a repo of this coordinator; run repo add first")
+    return refs
 
 
 @contextlib.contextmanager
@@ -122,27 +195,29 @@ def number(text):
     return int(raw)
 
 
-def blockers_in(body):
+def blockers_in(body, slug):
     found = []
     for match in BLOCKED_RE.finditer(body or ""):
-        for b in re.findall(r"#(\d+)", match.group(1)):
-            if int(b) not in found:
-                found.append(int(b))
+        for other, b in re.findall(rf"({SLUG})?#(\d+)", match.group(1)):
+            r = format_ref(other or slug, int(b))
+            if r not in found:
+                found.append(r)
     return found
 
 
-def view(n, fields):
-    return json.loads(run(["gh", "issue", "view", str(n), "--json", fields]))
+def view(key, fields):
+    slug, n = split_ref(key)
+    return json.loads(run(["gh", "issue", "view", str(n), "-R", slug, "--json", fields]))
 
 
-def fetch(numbers, known):
-    tracked = set(known) | set(numbers)
+def fetch(refs, known):
+    tracked = set(known) | set(refs)
     open_cache = {}
     entries = {}
-    for n in numbers:
+    for n in refs:
         issue = view(n, "number,title,body")
         blockers = []
-        for b in blockers_in(issue.get("body")):
+        for b in blockers_in(issue.get("body"), split_ref(n)[0]):
             if b == n:
                 continue
             if b not in tracked:
@@ -151,7 +226,7 @@ def fetch(numbers, known):
                 if not open_cache[b]:
                     continue
             blockers.append(b)
-        entries[str(n)] = {
+        entries[n] = {
             "title": issue.get("title", ""),
             "blockers": blockers,
             "session": None,
@@ -174,33 +249,47 @@ def unique(numbers):
 
 def cmd_init(args):
     name = check_name(args.coordinator)
-    path = os.path.join(state_dir(), name + ".json")
-    if args.rules_file == "-":
-        rules = sys.stdin.read()
-    elif args.rules_file:
-        with open(args.rules_file) as fh:
-            rules = fh.read()
-    else:
-        rules = ""
-    numbers = unique(number(n) for n in args.issues)
-    issues = fetch(numbers, [])
+    path = state_path(name)
+    if os.path.exists(path):
+        raise Fail(f"state already exists at {path}")
+    rules = read_rules(args.rules_file) or ""
+    repos = dict(repo_info(p, rules) for p in args.repo)
+    refs = tracked_refs(args.issues, repos)
+    issues = fetch(refs, [])
     with locked(path):
         if os.path.exists(path):
             raise Fail(f"state already exists at {path}")
         write(path, {
+            "version": VERSION,
             "coordinator": name,
-            "rules": rules,
+            "repos": repos,
             "issues": issues,
-            "log": [{"at": now(), "event": "init " + " ".join(f"#{n}" for n in numbers)}],
+            "log": [{"at": now(), "event": "init " + " ".join(refs)}],
         })
     print(path)
 
 
+def cmd_repo_add(args):
+    path = resolve(args.state)
+    rules = read_rules(args.rules_file)
+    slug, entry = repo_info(args.path, rules)
+
+    def change(data):
+        old = data["repos"].get(slug) or {}
+        if entry["rules"] is None:
+            entry["rules"] = old.get("rules", "")
+        data["repos"][slug] = entry
+
+    update(path, f"repo add {slug} {entry['path']}", change)
+    print(slug)
+
+
 def cmd_add(args):
     path = resolve(args.state)
-    numbers = unique(number(n) for n in args.issues)
-    existing = [int(k) for k in load(path)["issues"]]
-    entries = fetch([n for n in numbers if n not in existing], existing)
+    data = load(path)
+    refs = tracked_refs(args.issues, data["repos"])
+    existing = list(data["issues"])
+    entries = fetch([r for r in refs if r not in existing], existing)
     added = []
 
     def change(data):
@@ -209,13 +298,13 @@ def cmd_add(args):
                 data["issues"][key] = entry
                 added.append(key)
 
-    update(path, "add " + " ".join(f"#{n}" for n in numbers), change)
-    for n in numbers:
-        if str(n) not in added:
-            print(f"#{n} already tracked", file=sys.stderr)
+    update(path, "add " + " ".join(refs), change)
+    for r in refs:
+        if r not in added:
+            print(f"{r} already tracked", file=sys.stderr)
 
 
-def parse_pair(pair):
+def parse_pair(pair, repos, slug):
     if "=" not in pair:
         raise Fail(f"expected k=v or k+=v: {pair}")
     key, value = pair.split("=", 1)
@@ -226,7 +315,7 @@ def parse_pair(pair):
     if append and key not in APPENDABLE:
         raise Fail(f"+= only works for {', '.join(APPENDABLE)}")
     if key == "blockers":
-        value = unique(int(b) for b in re.findall(r"\d+", value))
+        value = unique(ref(b, repos, slug) for b in re.split(r"[\s,]+", value) if b)
     elif key == "status" and value not in STATUSES:
         raise Fail(f"unknown status {value}; expected one of {', '.join(STATUSES)}")
     elif key == "notes":
@@ -238,13 +327,14 @@ def parse_pair(pair):
 
 def cmd_set(args):
     path = resolve(args.state)
-    n = str(number(args.issue))
-    pairs = [parse_pair(p) for p in args.pairs]
+    repos = load(path)["repos"]
+    n = ref(args.issue, repos)
+    pairs = [parse_pair(p, repos, split_ref(n)[0]) for p in args.pairs]
 
     def change(data):
         issue = data["issues"].get(n)
         if issue is None:
-            raise Fail(f"#{n} is not tracked; add it first")
+            raise Fail(f"{n} is not tracked; add it first")
         for key, value, append in pairs:
             if not append:
                 issue[key] = value
@@ -253,7 +343,7 @@ def cmd_set(args):
             else:
                 issue[key] = f"{issue[key]}\n{value}" if issue[key] else value
 
-    update(path, f"set #{n} " + " ".join(args.pairs), change)
+    update(path, f"set {n} " + " ".join(args.pairs), change)
 
 
 def cmd_get(args):
@@ -261,29 +351,29 @@ def cmd_get(args):
     if args.issue is None:
         out = data
     else:
-        n = str(number(args.issue))
+        n = ref(args.issue, data["repos"])
         if n not in data["issues"]:
-            raise Fail(f"#{n} is not tracked")
-        out = dict(number=int(n), **data["issues"][n])
+            raise Fail(f"{n} is not tracked")
+        out = dict(ref=n, **data["issues"][n])
     json.dump(out, sys.stdout, indent=2)
     print()
 
 
 def cmd_unblocked(args):
     issues = load(resolve(args.state))["issues"]
-    for n in sorted(int(k) for k, v in issues.items() if is_ready(issues, v)):
+    for n in sorted((k for k, v in issues.items() if is_ready(issues, v)), key=split_ref):
         print(n)
 
 
 def is_ready(issues, v):
     return v["status"] == "waiting" and all(
-        issues.get(str(b), {}).get("status") in DONE for b in v["blockers"]
+        issues.get(b, {}).get("status") in DONE for b in v["blockers"]
     )
 
 
-def label(issues, n):
+def label(issues, n, repos):
     v = issues[n]
-    text = f"#{n} {v.get('title', '')}".rstrip()
+    text = f"{shown(n, repos)} {v.get('title', '')}".rstrip()
     if v["status"] in DONE:
         return f"{text} ✅"
     if is_ready(issues, v):
@@ -291,9 +381,9 @@ def label(issues, n):
     return f"{text} ({v['status']})"
 
 
-def graph(issues):
-    keys = sorted(issues, key=int)
-    tracked = {k: [str(b) for b in issues[k]["blockers"] if str(b) in issues] for k in keys}
+def graph(issues, repos):
+    keys = sorted(issues, key=split_ref)
+    tracked = {k: [b for b in issues[k]["blockers"] if b in issues] for k in keys}
     depth = {}
 
     def level(k, seen=()):
@@ -305,16 +395,16 @@ def graph(issues):
     parent = {}
     for k in keys:
         if tracked[k]:
-            parent[k] = max(tracked[k], key=lambda p: (level(p), int(p)))
+            parent[k] = max(tracked[k], key=lambda p: (level(p), split_ref(p)))
     children = {k: [c for c in keys if parent.get(c) == k] for k in keys}
     lines = []
     placed = set()
 
     def walk(k, prefix, branch, last, under=None):
         placed.add(k)
-        others = [f"#{p}" for p in tracked[k] if p != under]
+        others = [shown(p, repos) for p in tracked[k] if p != under]
         extra = f" ◄ {'also ' if under else ''}{', '.join(others)}" if others else ""
-        lines.append(prefix + branch + label(issues, k) + extra)
+        lines.append(prefix + branch + label(issues, k, repos) + extra)
         pad = prefix + ("" if not branch else "    " if last else "│   ")
         kids = [c for c in children[k] if c not in placed]
         for i, c in enumerate(kids):
@@ -359,7 +449,7 @@ def holding(lock):
 
 
 def locks_path():
-    return os.path.join(state_dir(), "locks.json")
+    return os.path.join(home(), "locks.json")
 
 
 def load_locks():
@@ -376,18 +466,19 @@ def load_locks():
 def cmd_show(args):
     data = load(resolve(args.state))
     issues = data["issues"]
+    repos = data["repos"]
     locks = load_locks()
     print(f"Coordinator: {data.get('coordinator', '?')}")
     print()
     print("```")
-    print("\n".join(graph(issues)) if issues else "(no issues)")
+    print("\n".join(graph(issues, repos)) if issues else "(no issues)")
     print("```")
     print()
     print("| Issue | Session | Status | PR | Verify |")
     print("|---|---|---|---|---|")
-    for k in sorted(issues, key=int):
+    for k in sorted(issues, key=split_ref):
         v = issues[k]
-        print(f"| #{k} | {cell(v.get('session'))} | {cell(v['status'])} | {pr_link(v.get('pr'))} | {cell(v.get('verify'))} |")
+        print(f"| {cell(shown(k, repos))} | {cell(v.get('session'))} | {cell(v['status'])} | {pr_link(v.get('pr'))} | {cell(v.get('verify'))} |")
     if locks:
         print()
         print("| Lock | Holder | Since | Queue | Note |")
@@ -423,7 +514,8 @@ def alive_sessions():
 
 
 def log_lock(entry):
-    with open(os.path.join(state_dir(), "locks.log"), "a") as fh:
+    os.makedirs(home(), exist_ok=True)
+    with open(os.path.join(home(), "locks.log"), "a") as fh:
         fh.write(json.dumps(dict(at=now(), **entry)) + "\n")
 
 
@@ -548,11 +640,18 @@ def parser():
     state.add_argument("--state", help="coordinator name or path to its state file")
     p = argparse.ArgumentParser(prog="sdlc_state.py", description="Shared state for coordinated GitHub issues.")
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("init", help="create <coordinator>.json from issues")
+    s = sub.add_parser("init", help="create coordinators/<coordinator>/state.json from repos and issues")
     s.add_argument("coordinator")
-    s.add_argument("--issues", nargs="+", required=True)
-    s.add_argument("--rules-file", help="file holding the rules text, or - for stdin")
+    s.add_argument("--repo", nargs="+", default=["."], metavar="PATH", help="local checkouts the coordinator covers (default: .)")
+    s.add_argument("--issues", nargs="+", required=True, metavar="REF")
+    s.add_argument("--rules-file", help="file holding the rules text for these repos, or - for stdin")
     s.set_defaults(func=cmd_init)
+    s = sub.add_parser("repo", help="repos the coordinator covers")
+    rs = s.add_subparsers(dest="repo_cmd", required=True)
+    s = rs.add_parser("add", parents=[state], help="add a repo by its local checkout, or update it")
+    s.add_argument("path")
+    s.add_argument("--rules-file", help="file holding the repo's rules text, or - for stdin")
+    s.set_defaults(func=cmd_repo_add)
     s = sub.add_parser("add", parents=[state], help="track more issues")
     s.add_argument("issues", nargs="+")
     s.set_defaults(func=cmd_add)
@@ -567,7 +666,7 @@ def parser():
     s.set_defaults(func=cmd_unblocked)
     s = sub.add_parser("show", parents=[state], help="print the dependency chart, status table and locks")
     s.set_defaults(func=cmd_show)
-    s = sub.add_parser("lock", help="FIFO locks on shared devices, kept in locks.json")
+    s = sub.add_parser("lock", help="FIFO locks on shared devices, kept in the home's locks.json")
     ls = s.add_subparsers(dest="lock_cmd", required=True)
     s = ls.add_parser("acquire", help="take a lock, or with --wait queue until it is yours")
     s.add_argument("name")
