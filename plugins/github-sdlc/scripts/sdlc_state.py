@@ -5,15 +5,17 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-STATUSES = ("waiting", "running", "pr_open", "merged", "cleaned")
+STATUSES = ("waiting", "running", "pr_open", "merged", "cleaned", "dropped")
 DONE = ("merged", "cleaned")
-FIELDS = ("blockers", "session", "id", "status", "pr", "verify", "notes")
+FINISHED = DONE + ("dropped",)
+FIELDS = ("blockers", "session", "id", "status", "verify", "notes")
 APPENDABLE = ("blockers", "notes")
 VERSION = 2
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -180,12 +182,35 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime(STAMP)
 
 
+def log_path(path):
+    return os.path.join(os.path.dirname(path), "log.jsonl")
+
+
+def append_log(path, event):
+    with open(log_path(path), "a") as fh:
+        fh.write(json.dumps({"at": now(), "event": event}) + "\n")
+
+
+def read_log(path):
+    entries = []
+    try:
+        with open(log_path(path)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError):
+                    entry = json.loads(line)
+                    if isinstance(entry, dict):
+                        entries.append(entry)
+    except FileNotFoundError:
+        pass
+    return entries
+
+
 def update(path, event, change):
     with locked(path):
         data = load(path)
         change(data)
-        data["log"].append({"at": now(), "event": event})
         write(path, data)
+        append_log(path, event)
 
 
 def number(text):
@@ -228,13 +253,12 @@ def fetch(refs, known):
             blockers.append(b)
         entries[n] = {
             "title": issue.get("title", ""),
+            "status": "waiting",
             "blockers": blockers,
             "session": None,
-            "id": None,
-            "status": "waiting",
-            "pr": None,
+            "prs": [],
             "verify": None,
-            "notes": "",
+            "notes": [],
         }
     return entries
 
@@ -264,8 +288,8 @@ def cmd_init(args):
             "coordinator": name,
             "repos": repos,
             "issues": issues,
-            "log": [{"at": now(), "event": "init " + " ".join(refs)}],
         })
+        append_log(path, "init " + " ".join(refs))
     print(path)
 
 
@@ -319,7 +343,7 @@ def parse_pair(pair, repos, slug):
     elif key == "status" and value not in STATUSES:
         raise Fail(f"unknown status {value}; expected one of {', '.join(STATUSES)}")
     elif key == "notes":
-        pass
+        value = [value] if value else []
     elif value == "":
         value = None
     return key, value, append
@@ -336,12 +360,16 @@ def cmd_set(args):
         if issue is None:
             raise Fail(f"{n} is not tracked; add it first")
         for key, value, append in pairs:
-            if not append:
+            if key in ("session", "id"):
+                session = dict(issue.get("session") or {"name": None, "id": None})
+                session["name" if key == "session" else "id"] = value
+                issue["session"] = session if session["name"] or session["id"] else None
+            elif not append:
                 issue[key] = value
             elif key == "blockers":
                 issue[key] = unique(issue[key] + value)
             else:
-                issue[key] = f"{issue[key]}\n{value}" if issue[key] else value
+                issue[key] = issue[key] + value
 
     update(path, f"set {n} " + " ".join(args.pairs), change)
 
@@ -376,14 +404,16 @@ def label(issues, n, repos):
     text = f"{shown(n, repos)} {v.get('title', '')}".rstrip()
     if v["status"] in DONE:
         return f"{text} ✅"
+    if v["status"] == "dropped":
+        return f"{text} ✖ dropped"
     if is_ready(issues, v):
         return f"{text} ◄ ready"
     return f"{text} ({v['status']})"
 
 
-def graph(issues, repos):
-    keys = sorted(issues, key=split_ref)
-    tracked = {k: [b for b in issues[k]["blockers"] if b in issues] for k in keys}
+def graph(issues, repos, keys=None):
+    keys = sorted(issues if keys is None else keys, key=split_ref)
+    tracked = {k: [b for b in issues[k]["blockers"] if b in keys] for k in keys}
     depth = {}
 
     def level(k, seen=()):
@@ -402,7 +432,7 @@ def graph(issues, repos):
 
     def walk(k, prefix, branch, last, under=None):
         placed.add(k)
-        others = [shown(p, repos) for p in tracked[k] if p != under]
+        others = [shown(p, repos) for p in issues[k]["blockers"] if p in issues and p != under]
         extra = f" ◄ {'also ' if under else ''}{', '.join(others)}" if others else ""
         lines.append(prefix + branch + label(issues, k, repos) + extra)
         pad = prefix + ("" if not branch else "    " if last else "│   ")
@@ -426,11 +456,10 @@ def cell(value):
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
-def pr_link(pr):
-    if pr is None or pr == "":
-        return "-"
-    pr = str(pr)
-    return f"#{pr}" if pr.isdigit() else cell(pr)
+def by_repo(issues, repos):
+    keys = sorted(issues, key=split_ref)
+    slugs = unique(list(repos) + [split_ref(k)[0] for k in keys])
+    return [(slug, [k for k in keys if split_ref(k)[0] == slug]) for slug in slugs]
 
 
 def queued(entry):
@@ -468,17 +497,26 @@ def cmd_show(args):
     issues = data["issues"]
     repos = data["repos"]
     locks = load_locks()
+    groups = by_repo(issues, repos)
     print(f"Coordinator: {data.get('coordinator', '?')}")
-    print()
-    print("```")
-    print("\n".join(graph(issues, repos)) if issues else "(no issues)")
-    print("```")
-    print()
-    print("| Issue | Session | Status | PR | Verify |")
-    print("|---|---|---|---|---|")
-    for k in sorted(issues, key=split_ref):
-        v = issues[k]
-        print(f"| {cell(shown(k, repos))} | {cell(v.get('session'))} | {cell(v['status'])} | {pr_link(v.get('pr'))} | {cell(v.get('verify'))} |")
+    for slug, keys in groups:
+        if len(groups) > 1:
+            print()
+            print(f"### {slug}")
+        print()
+        print("```")
+        print("\n".join(graph(issues, repos, keys)) if keys else "(no issues)")
+        print("```")
+        if not keys:
+            continue
+        print()
+        print("| Issue | Session | Status | PR | Verify |")
+        print("|---|---|---|---|---|")
+        for k in keys:
+            v = issues[k]
+            session = (v.get("session") or {}).get("name")
+            prs = ", ".join(shown(p, repos) for p in v.get("prs") or [])
+            print(f"| {cell(shown(k, repos))} | {cell(session)} | {cell(v['status'])} | {cell(prs)} | {cell(v.get('verify'))} |")
     if locks:
         print()
         print("| Lock | Holder | Since | Queue | Note |")
@@ -487,6 +525,50 @@ def cmd_show(args):
             lock = locks[name] or {}
             queue = ", ".join(queued(q) for q in lock.get("queue") or []) or "-"
             print(f"| {cell(name)} | {cell(holding(lock))} | {cell(lock.get('since'))} | {cell(queue)} | {cell(lock.get('note'))} |")
+
+
+def cmd_log(args):
+    path = resolve(args.state)
+    pattern = None
+    if args.item:
+        pattern = re.compile(re.escape(ref(args.item, load(path)["repos"])) + r"(?!\d)")
+    for entry in read_log(path):
+        if pattern is None or pattern.search(entry.get("event", "")):
+            print(f"{entry.get('at', '?')} {entry.get('event', '')}")
+
+
+def cmd_list(args):
+    d = coordinators()
+    names = sorted(f for f in os.listdir(d) if os.path.isfile(state_path(f))) if os.path.isdir(d) else []
+    if not names:
+        print(f"no coordinators in {d}")
+    for name in names:
+        path = state_path(name)
+        try:
+            data = load(path)
+            entries = read_log(path)
+        except ValueError as e:
+            print(f"{name}: unreadable ({e})")
+            continue
+        statuses = [v.get("status") for v in data.get("issues", {}).values()]
+        counts = ", ".join(f"{statuses.count(s)} {s}" for s in STATUSES if s in statuses) or "no issues"
+        repos = ", ".join(data.get("repos") or {}) or "no repos"
+        last = entries[-1].get("at", "?") if entries else "-"
+        print(f"{name}: {repos}; {counts}; last {last}")
+
+
+def cmd_archive(args):
+    name = check_name(args.name)
+    src = os.path.join(coordinators(), name)
+    dst = os.path.join(home(), "archive", name)
+    if not os.path.isdir(src):
+        raise Fail(f"no coordinator named {name} in {coordinators()}")
+    if os.path.exists(dst):
+        raise Fail(f"{dst} already exists")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with locked(state_path(name)):
+        shutil.move(src, dst)
+    print(dst)
 
 
 def check_lock(name):
@@ -666,6 +748,14 @@ def parser():
     s.set_defaults(func=cmd_unblocked)
     s = sub.add_parser("show", parents=[state], help="print the dependency chart, status table and locks")
     s.set_defaults(func=cmd_show)
+    s = sub.add_parser("log", parents=[state], help="print the coordinator's event log")
+    s.add_argument("--item", metavar="REF", help="only events naming this issue")
+    s.set_defaults(func=cmd_log)
+    s = sub.add_parser("list", help="print each coordinator with its repos, status counts and last event")
+    s.set_defaults(func=cmd_list)
+    s = sub.add_parser("archive", help="move a finished coordinator to the home's archive/")
+    s.add_argument("name")
+    s.set_defaults(func=cmd_archive)
     s = sub.add_parser("lock", help="FIFO locks on shared devices, kept in the home's locks.json")
     ls = s.add_subparsers(dest="lock_cmd", required=True)
     s = ls.add_parser("acquire", help="take a lock, or with --wait queue until it is yours")
