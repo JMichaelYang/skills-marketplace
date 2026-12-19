@@ -12,6 +12,10 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import sdlc_github
+
 STATUSES = ("waiting", "running", "pr_open", "merged", "cleaned", "dropped")
 DONE = ("merged", "cleaned")
 FINISHED = DONE + ("dropped",)
@@ -387,6 +391,47 @@ def cmd_get(args):
     print()
 
 
+def github(fn, *args):
+    try:
+        return fn(*args)
+    except sdlc_github.GitHubError as e:
+        raise Fail(str(e))
+
+
+def cmd_pr_add(args):
+    path = resolve(args.state)
+    n = ref(args.item, load(path)["repos"])
+    pr = github(sdlc_github.pr_ref, args.pr)
+
+    def change(data):
+        issue = data["issues"].get(n)
+        if issue is None:
+            raise Fail(f"{n} is not tracked; add it first")
+        issue["prs"] = unique((issue.get("prs") or []) + [pr])
+
+    update(path, f"pr add {n} {pr}", change)
+
+
+def cmd_prs(args):
+    if args.ref and args.item:
+        raise Fail("pass an item or --ref, not both")
+    if args.ref:
+        key, recorded = ref(args.ref), []
+    elif args.item:
+        data = load(resolve(args.state))
+        key = ref(args.item, data["repos"])
+        if key not in data["issues"]:
+            raise Fail(f"{key} is not tracked; pass --ref to look it up anyway")
+        recorded = data["issues"][key].get("prs") or []
+    else:
+        raise Fail("pass an item or --ref")
+    prs = github(sdlc_github.find_prs, key, recorded)
+    if not prs:
+        raise Fail(f"no PR found for {key}")
+    for pr in prs:
+        print(sdlc_github.pr_url(pr))
+
+
 def cmd_unblocked(args):
     issues = load(resolve(args.state))["issues"]
     for n in sorted((k for k, v in issues.items() if is_ready(issues, v)), key=split_ref):
@@ -744,6 +789,16 @@ def parser():
     s = sub.add_parser("get", parents=[state], help="print an issue, or the whole state")
     s.add_argument("issue", nargs="?")
     s.set_defaults(func=cmd_get)
+    s = sub.add_parser("pr", help="PRs recorded for an issue")
+    ps = s.add_subparsers(dest="pr_cmd", required=True)
+    s = ps.add_parser("add", parents=[state], help="record a PR for an issue")
+    s.add_argument("item")
+    s.add_argument("pr", help="PR URL or owner/repo#n")
+    s.set_defaults(func=cmd_pr_add)
+    s = sub.add_parser("prs", parents=[state], help="print an issue's PR URLs, open first then newest")
+    s.add_argument("item", nargs="?")
+    s.add_argument("--ref", metavar="REF", help="look up any issue, tracked or not")
+    s.set_defaults(func=cmd_prs)
     s = sub.add_parser("unblocked", parents=[state], help="print waiting issues whose blockers merged")
     s.set_defaults(func=cmd_unblocked)
     s = sub.add_parser("show", parents=[state], help="print the dependency chart, status table and locks")
