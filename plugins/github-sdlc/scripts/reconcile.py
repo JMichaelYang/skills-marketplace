@@ -2,151 +2,156 @@ import argparse
 import datetime
 import json
 import os
-import re
 import shutil
+import subprocess
 import sys
 import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import sdlc_github
 import sdlc_state
 
 ACTIVE = ("running", "pr_open")
-PR_FIELDS = "number,state,headRefName,body,mergedAt"
 MAX_BACKOFF = 1800
-TAKEOVER = re.compile(r"\b(?:take[- ]?over|took over|taken over)\b", re.I)
-LOCK_NAME = (
-    re.compile(r"\block\s+([A-Za-z0-9][\w.-]*)", re.I),
-    re.compile(r"\b(?:take[- ]?over|took over|taken over)\s+(?:of\s+)?([A-Za-z0-9][\w.-]*)", re.I),
-)
+LINKED = "closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state mergedAt repository { nameWithOwner } } }"
 
 
 class Transient(Exception):
     pass
 
 
-def query(cmd):
-    try:
-        return json.loads(sdlc_state.run(cmd) or "null") or []
-    except sdlc_state.Fail as e:
-        raise Transient(str(e))
-    except ValueError as e:
-        raise Transient(f"{' '.join(cmd[:3])} returned invalid JSON: {e}")
-
-
 def parse_time(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def pr_number(value):
-    match = re.search(r"(\d+)\s*$", str(value or ""))
-    return int(match.group(1)) if match else None
+def build_query(items):
+    repos = {}
+    for key, item in items.items():
+        slug, n = sdlc_github.split(key)
+        repos.setdefault(slug, {"issues": set(), "prs": set()})["issues"].add(n)
+        for pr in item.get("prs") or []:
+            pr_slug, pr_n = sdlc_github.split(sdlc_github.pr_ref(pr))
+            repos.setdefault(pr_slug, {"issues": set(), "prs": set()})["prs"].add(pr_n)
+    aliases = {}
+    parts = []
+    for i, slug in enumerate(sorted(repos)):
+        aliases[slug] = f"r{i}"
+        owner, name = slug.split("/", 1)
+        fields = [f"i{n}: issue(number: {n}) {{ {LINKED} }}" for n in sorted(repos[slug]["issues"])]
+        fields += [f"p{n}: pullRequest(number: {n}) {{ state mergedAt }}" for n in sorted(repos[slug]["prs"])]
+        parts.append(f'r{i}: repository(owner: "{owner}", name: "{name}") {{ {" ".join(fields)} }}')
+    return "{ " + " ".join(parts) + " }", aliases
 
 
-def merged_at(n, issue, prs):
-    want = pr_number(issue.get("pr"))
-    closes = re.compile(rf"\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s+#{n}\b", re.I)
-    times = [
-        pr["mergedAt"] for pr in prs
-        if pr.get("state") == "MERGED" and pr.get("mergedAt") and (
-            pr.get("number") == want
-            or (pr.get("headRefName") or "").startswith(f"{n}-")
-            or closes.search(pr.get("body") or "")
-        )
-    ]
-    return max(times, key=parse_time) if times else None
-
-
-def alive(issue, agents):
-    sid = issue.get("id")
-    if sid:
-        return any(a.get("id") == sid or str(a.get("sessionId") or "").startswith(sid) for a in agents)
-    return any(a.get("name") == issue.get("session") for a in agents)
-
-
-def read_json(path, default):
+def graphql(text):
+    cmd = ["gh", "api", "graphql", "-f", f"query={text}"]
     try:
-        with open(path) as fh:
-            return json.load(fh)
+        out = subprocess.run(cmd, capture_output=True, text=True)
     except FileNotFoundError:
-        return default
-
-
-def lock_table(locks):
-    table = locks.get("locks") if isinstance(locks.get("locks"), dict) else locks
-    return [k for k, v in table.items() if isinstance(v, dict)]
-
-
-def lock_name(entry, text, names):
-    if isinstance(entry, dict):
-        for key in ("lock", "name"):
-            if isinstance(entry.get(key), str):
-                return entry[key]
-    for name in sorted(names, key=len, reverse=True):
-        if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", text):
-            return name
-    for pattern in LOCK_NAME:
-        match = pattern.search(text)
-        if match:
-            return match.group(1)
-    return "unknown"
-
-
-def takeovers(path):
+        raise Transient("gh not found on PATH")
     try:
-        locks = read_json(path, {})
+        body = json.loads(out.stdout or "null")
+    except ValueError:
+        body = None
+    data = body.get("data") if isinstance(body, dict) else None
+    errors = body.get("errors") or [] if isinstance(body, dict) else []
+    if not isinstance(data, dict) or any(e.get("type") != "NOT_FOUND" for e in errors):
+        raise Transient(f"gh api graphql failed: {out.stderr.strip() or out.stdout.strip()}")
+    for e in errors:
+        print(f"reconcile: {e.get('message')}", file=sys.stderr)
+    return data
+
+
+def merge_times(items):
+    text, aliases = build_query(items)
+    data = graphql(text)
+    times = {}
+    for key, item in items.items():
+        slug, n = sdlc_github.split(key)
+        issue = (data.get(aliases[slug]) or {}).get(f"i{n}") or {}
+        found = [node.get("mergedAt") for node in ((issue.get("closedByPullRequestsReferences") or {}).get("nodes") or [])]
+        for pr in item.get("prs") or []:
+            pr_slug, pr_n = sdlc_github.split(sdlc_github.pr_ref(pr))
+            found.append(((data.get(aliases[pr_slug]) or {}).get(f"p{pr_n}") or {}).get("mergedAt"))
+        found = [t for t in found if t]
+        if found:
+            times[key] = max(found, key=parse_time)
+    return times
+
+
+def agents():
+    try:
+        return json.loads(sdlc_state.run(["claude", "agents", "--json"]) or "null") or []
+    except sdlc_state.Fail as e:
+        raise Transient(str(e))
     except ValueError as e:
-        raise Transient(f"cannot read {path}: {e}")
-    if not isinstance(locks, dict):
-        return []
-    names = lock_table(locks)
-    found = []
-    for entry in locks.get("log") or []:
-        if isinstance(entry, dict):
-            kind = " ".join(str(entry.get(k) or "") for k in ("event", "action", "type", "kind"))
-            text = kind.strip() or json.dumps(entry, sort_keys=True)
-        else:
-            text = str(entry)
-        if TAKEOVER.search(text):
-            found.append((json.dumps(entry, sort_keys=True), lock_name(entry, text, names)))
-    return found
+        raise Transient(f"claude agents returned invalid JSON: {e}")
+
+
+def alive(session, found):
+    sid = session.get("id")
+    if sid:
+        return any(a.get("id") == sid or str(a.get("sessionId") or "").startswith(sid) for a in found)
+    return any(a.get("name") == session.get("name") for a in found)
+
+
+def locks_log():
+    return os.path.join(sdlc_state.home(), "locks.log")
+
+
+def log_size():
+    try:
+        return os.path.getsize(locks_log())
+    except FileNotFoundError:
+        return 0
+
+
+def takeovers(offset):
+    try:
+        with open(locks_log(), "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() < offset:
+                offset = 0
+            fh.seek(offset)
+            chunk = fh.read()
+    except FileNotFoundError:
+        return [], 0
+    end = chunk.rfind(b"\n") + 1
+    events = []
+    for line in chunk[:end].splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("event") == "takeover":
+            events.append(f"lock_takeover {entry.get('lock') or 'unknown'}")
+    return events, offset + end
 
 
 def check(path, grace, side):
-    issues = sdlc_state.load(path)["issues"]
-    if all(v.get("status") == "cleaned" for v in issues.values()):
-        return [("all_done", None)]
-    prs = query(["gh", "pr", "list", "--state", "all", "--limit", "200", "--json", PR_FIELDS])
-    agents = query(["claude", "agents", "--json"])
+    items = sdlc_state.load(path)["issues"]
+    if all(v.get("status") in sdlc_state.FINISHED for v in items.values()):
+        return ["all_done"], [], side["locks_offset"]
+    pending = {k: v for k, v in items.items() if v.get("status") not in sdlc_state.FINISHED}
+    try:
+        times = merge_times(pending)
+    except sdlc_github.GitHubError as e:
+        raise Transient(str(e))
+    watched = {k: v for k, v in pending.items() if k not in times and v.get("status") in ACTIVE and v.get("session")}
+    found = agents() if watched else []
     now = datetime.datetime.now(datetime.timezone.utc)
     events = []
-    for key in sorted(issues, key=int):
-        issue = issues[key]
-        if issue.get("status") == "cleaned":
-            continue
-        at = merged_at(key, issue, prs)
-        if at:
-            if (now - parse_time(at)).total_seconds() >= grace:
-                events.append((f"unreported_merge {key}", f"unreported_merge {key} {at}"))
-            continue
-        who = issue.get("id") or issue.get("session")
-        if issue.get("status") in ACTIVE and who and not alive(issue, agents):
-            events.append((f"dead_session {key}", f"dead_session {key} {who}"))
-    found = takeovers(os.path.join(os.path.dirname(path), "locks.json"))
-    if side["takeovers"] is None:
-        side["takeovers"] = [k for k, _ in found]
-    else:
-        events += [(f"lock_takeover {name}", k) for k, name in found if k not in side["takeovers"]]
-    return [(line, k) for line, k in events if k not in side["reported"]]
-
-
-def record(side, events):
-    for line, key in events:
-        if line.startswith("lock_takeover"):
-            side["takeovers"].append(key)
-        elif key:
-            side["reported"].append(key)
+    for key in sorted(pending, key=sdlc_github.split):
+        if key in times:
+            if (now - parse_time(times[key])).total_seconds() >= grace:
+                events.append(f"unreported_merge {key} {times[key]}")
+        elif key in watched and not alive(watched[key]["session"], found):
+            session = watched[key]["session"]
+            events.append(f"dead_session {key} {session.get('name') or session.get('id')}")
+    locks, offset = takeovers(side["locks_offset"])
+    return [e for e in events if e not in side["reported"]], locks, offset
 
 
 def main():
@@ -169,15 +174,18 @@ def main():
                 raise sdlc_state.Fail(f"{tool} not found on PATH")
         path = sdlc_state.resolve(args.state)
         sdlc_state.load(path)
-        side_path = os.path.join(os.path.dirname(path), f".reconcile-{os.path.basename(path)}")
-        side = read_json(side_path, None)
-        fresh = side is None
-        if fresh:
-            side = {"reported": [], "takeovers": None}
+        side_path = os.path.join(os.path.dirname(path), "reconcile.json")
+        try:
+            with open(side_path) as fh:
+                side = json.load(fh)
+            fresh = False
+        except FileNotFoundError:
+            side = {"reported": [], "locks_offset": log_size()}
+            fresh = True
         delay = args.interval
         while True:
             try:
-                events = check(path, args.grace, side)
+                events, locks, offset = check(path, args.grace, side)
                 delay = args.interval
             except Transient as e:
                 if not args.until_anomaly:
@@ -186,18 +194,21 @@ def main():
                 print(f"{e}; retrying in {delay:g}s", file=sys.stderr)
                 time.sleep(delay)
                 continue
+            events += locks
             if args.until_anomaly:
-                record(side, events)
-                if events or fresh:
+                side["reported"] += [e for e in events if e != "all_done" and not e.startswith("lock_takeover ")]
+                moved = offset != side["locks_offset"]
+                side["locks_offset"] = offset
+                if events or moved or fresh:
                     sdlc_state.write(side_path, side)
                     fresh = False
-            for line, _ in events:
+            for line in events:
                 print(line)
             sys.stdout.flush()
             if events or not args.until_anomaly:
                 return 0
             time.sleep(delay)
-    except (sdlc_state.Fail, ValueError, KeyError) as e:
+    except (sdlc_state.Fail, sdlc_github.GitHubError, ValueError, KeyError) as e:
         print(f"reconcile: {e}", file=sys.stderr)
         return 1
 
